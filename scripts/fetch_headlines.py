@@ -82,6 +82,56 @@ ALIASES = {
     "SKPC.CA": {"ar": "سيدى كرير للبتروكيماويات - سيدبك", "en": "Sidi Kerir Petrochemicals Co."},
 }
 
+# Words that name no particular company (1017): too common in EGX legal names
+# to prove a headline is about this company.
+GENERIC_AR = {"مصر", "مصري", "مصرية", "المصرية", "المصري", "شركة", "شركه", "القابضة", "القابضه",
+              "للاستثمار", "والاستثمار", "للصناعات", "للصناعه", "والتنمية", "للتنمية", "بنك", "من", "في"}
+GENERIC_EN = {"egypt", "egyptian", "company", "misr", "group", "industries", "holding", "bank",
+              "stock", "development", "investment", "investments", "international", "financial",
+              "food", "foods", "for", "and", "the", "of"}
+
+
+def _ar_stem(w):
+    for p in ("وال", "لل", "ال", "ل", "و"):
+        if w.startswith(p) and len(w) - len(p) >= 3:
+            return w[len(p):]
+    return w
+
+
+def _ar_words(s):
+    return [w for w in re.split(r"[^\u0600-\u06FFA-Za-z0-9]+", s or "") if w]
+
+
+def distinctive_tokens(alias, ticker, short):
+    """(arabic stems, english words, ticker code) that identify the company
+    beyond the short-form query (1017). The short form itself, generic words
+    and words shorter than 3 (Arabic) or 4 (English) letters never count."""
+    ar_full = alias.get("ar", "")
+    short_stems = {_ar_stem(w) for w in _ar_words(short)}
+    ar = set()
+    for w in _ar_words(ar_full):
+        if w in GENERIC_AR or _ar_stem(w) in {_ar_stem(g) for g in GENERIC_AR}:
+            continue
+        s = _ar_stem(w)
+        if len(s) >= 3 and s not in short_stems:
+            ar.add(s)
+    en = {w.lower() for w in _ar_words(alias.get("en", ""))
+          if w.isascii() and len(w) >= 4 and w.lower() not in GENERIC_EN
+          and w.lower() not in {x.lower() for x in _ar_words(short) if x.isascii()}}
+    return ar, en, ticker.split(".")[0].lower()
+
+
+def short_form_relevant(title, alias, ticker, short):
+    """1017: a headline found only through the SHORT-form query must also carry
+    another distinctive token of the full legal name, the English alias or the
+    ticker code. Full-name and English results never pass through this check."""
+    ar, en, code = distinctive_tokens(alias, ticker, short)
+    words = _ar_words(title)
+    stems = {_ar_stem(w) for w in words}
+    lower = {w.lower() for w in words}
+    return bool(stems & ar) or bool(lower & en) or code in lower
+
+
 GTX_URL = "https://translate.googleapis.com/translate_a/single"
 MAX_TRANSLATE = 40        # per-run cap on translation calls
 TRANSLATE_TIMEOUT = 10    # seconds per translation call
@@ -137,36 +187,40 @@ def main():
     queries = []
     if ticker.endswith(".CA"):
         if alias.get("ar"):
-            queries.append((alias["ar"], "ar", "EG"))
+            queries.append((alias["ar"], "ar", "EG", None))
             # A long legal name can underperform as a query; when the
             # name carries a short form — "(سوديك)" or a trailing
             # "- عتاقة" — query that too.
+            # 1017: results of a short-form query must pass short_form_relevant
+            # (the 5th element is the short form; None for full-name queries).
             m = re.search(r"\(([^)]{3,})\)", alias["ar"])
             if m:
-                queries.append((m.group(1), "ar", "EG"))
+                queries.append((m.group(1), "ar", "EG", m.group(1)))
             else:
                 tail = re.split(r"-\s*", alias["ar"])[-1].strip()
                 if tail != alias["ar"] and len(tail) >= 4:
-                    queries.append((tail, "ar", "EG"))
+                    queries.append((tail, "ar", "EG", tail))
         if alias.get("en"):
-            queries.append((alias["en"], "en", "US"))
-        queries.append((ticker + " stock", "en", "US"))
-        queries.append((ticker, "en", "US"))
+            queries.append((alias["en"], "en", "US", None))
+        queries.append((ticker + " stock", "en", "US", None))
+        queries.append((ticker, "en", "US", None))
     else:
         bare = ticker.split(".")[0]
-        queries.append((f"{bare} stock", "en", "US"))
-        queries.append((f"{bare} earnings", "en", "US"))
+        queries.append((f"{bare} stock", "en", "US", None))
+        queries.append((f"{bare} earnings", "en", "US", None))
 
     days = args.days
     items, seen = [], set()
     for _ in range(2):  # widen the window once if English coverage is thin
-        for q, lang, country in queries:
+        for q, lang, country, short in queries:
             try:
                 got = gnews(q, lang, country, days)
             except Exception as e:
                 print(f"WARN gnews failed ({q}): {e}", file=sys.stderr)
                 continue
             for it in got:
+                if short and not short_form_relevant(it["title"], alias, ticker, short):
+                    continue
                 key = re.sub(r"\s+", " ", re.sub(r" - [^-]+$", "", it["title"])).strip().lower()
                 if key and key not in seen:
                     seen.add(key)
