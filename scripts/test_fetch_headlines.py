@@ -60,9 +60,21 @@ check("a headline carrying the ticker code passes",
 check("a generic word alone (مصر) does not pass",
       not F.short_form_relevant("عتاقة مصر السويس", F.ALIASES["ATQA.CA"], "ATQA.CA", "عتاقة"))
 # parenthesised short form (OCDI / SODIC)
-check("OCDI: a SODIC-only headline is rejected, one with another name word passes",
-      not F.short_form_relevant("سوديك تطلق مشروع", F.ALIASES["OCDI.CA"], "OCDI.CA", "سوديك")
-      and F.short_form_relevant("السادس من اكتوبر للتنميه (سوديك) توزع", F.ALIASES["OCDI.CA"], "OCDI.CA", "سوديك"))
+# 1017b F1: OCDI's short form (SODIC) is a verified distinctive name, so a SODIC-only
+# headline passes. This replaces the 1017 check that rejected it. ATQA stays strict.
+OC = F.ALIASES["OCDI.CA"]
+check("1017b F1: OCDI SODIC-only headline passes",
+      F.short_form_relevant("سوديك تحقق أرباحا قياسية - Reuters", OC, "OCDI.CA", "سوديك"))
+check("1017b F1: OCDI headline with an attached prefix (لسوديك) passes",
+      F.short_form_relevant("أرباح لسوديك ترتفع", OC, "OCDI.CA", "سوديك"))
+check("1017b F1: OCDI headline with another name word still passes",
+      F.short_form_relevant("السادس من اكتوبر للتنميه (سوديك) توزع", OC, "OCDI.CA", "سوديك"))
+check("1017b F1: OCDI headline that names no company word is still rejected",
+      not F.short_form_relevant("حريق في منطقة بالسويس", OC, "OCDI.CA", "سوديك"))
+check("1017b F1: the same short form for another ticker is NOT verified (ATQA district still rejected)",
+      not F.short_form_relevant("سوديك تحقق أرباحا", F.ALIASES["ATQA.CA"], "ATQA.CA", "سوديك")
+      and not F.short_form_relevant(district, F.ALIASES["ATQA.CA"], "ATQA.CA", "عتاقة"))
+check("1017b F1: ATQA is not in VERIFIED_SHORT", "ATQA.CA" not in F.VERIFIED_SHORT)
 # whole flow
 scored, seen = run("ATQA.CA", {ATQA: [], "عتاقة": [district, company],
                                "Misr National Steel - Ataqa": ["Ataqa Steel in English"]})
@@ -72,5 +84,36 @@ check("flow: district headline not scored, company headline scored, English unaf
       str(scored))
 scored, _ = run("ATQA.CA", {ATQA: [district]})
 check("flow: a full-name query result is NOT filtered (district text kept)", scored == ["EN:" + district], str(scored))
+# 1017b F2: the 90-day widening gate counts SCORABLE headlines after translation.
+def run_days(ticker, by_days, translate):
+    seen_days = []
+    def fake(q, lang, country, days):
+        seen_days.append(days)
+        return [{"title": t, "date": ""} for t in by_days.get(days, []) if q == F.ALIASES[ticker]["ar"]]
+    og, ot, oa = F.gnews, F.translate_ar_en, sys.argv
+    F.gnews, F.translate_ar_en = fake, translate
+    out = os.path.join(tempfile.mkdtemp(), "h.json")
+    sys.argv = ["x", "--ticker", ticker, "--out", out]
+    try:
+        F.main()
+    finally:
+        F.gnews, F.translate_ar_en, sys.argv = og, ot, oa
+    return json.load(open(out)), seen_days
+
+
+three_ar = ["خبر أول عن الشركة", "خبر ثان عن الشركة", "خبر ثالث عن الشركة"]
+calls = []
+def tr_fail_30(t):
+    calls.append(t)
+    return None if t in three_ar else "EN:" + t
+scored, days_seen = run_days("POUL.CA", {30: three_ar, 90: three_ar + ["English headline one", "English headline two",
+                                                                      "English headline three"]}, tr_fail_30)
+check("1017b F2: 3 Arabic headlines at 30d that all fail translation widen to 90d", 90 in days_seen, str(days_seen))
+check("1017b F2: the 90d English headlines are scored", len(scored) == 3 and all(x.startswith("English") for x in scored), str(scored))
+check("1017b F2: a failed translation is not retried at 90d (cached)", sorted(calls) == sorted(three_ar), str(calls))
+scored, days_seen = run_days("POUL.CA", {30: three_ar}, lambda t: "EN:" + t)
+check("1017b F2: 3 translatable Arabic headlines do NOT widen", 90 not in days_seen and len(scored) == 3, str((days_seen, scored)))
+scored, days_seen = run_days("POUL.CA", {30: three_ar[:2], 90: ["x one", "x two"]}, lambda t: "EN:" + t)
+check("1017b F2: fewer than 3 scorable at 30d widens", 90 in days_seen, str(days_seen))
 print("test_fetch_headlines: %d passed, %d failed" % (N["pass"], N["fail"]))
 sys.exit(1 if N["fail"] else 0)

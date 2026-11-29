@@ -91,6 +91,13 @@ GENERIC_EN = {"egypt", "egyptian", "company", "misr", "group", "industries", "ho
               "food", "foods", "for", "and", "the", "of"}
 
 
+# 1017b F1: short forms verified as distinctive for one company, so a headline
+# that carries only the short form passes the short-form check. Seeded with
+# OCDI.CA / SODIC (the brand name of the company, not a place). ATQA.CA is
+# deliberately NOT here: its short form also names a district.
+VERIFIED_SHORT = {"OCDI.CA": ("سوديك", "sodic")}
+
+
 def _ar_stem(w):
     for p in ("وال", "لل", "ال", "ل", "و"):
         if w.startswith(p) and len(w) - len(p) >= 3:
@@ -105,7 +112,8 @@ def _ar_words(s):
 def distinctive_tokens(alias, ticker, short):
     """(arabic stems, english words, ticker code) that identify the company
     beyond the short-form query (1017). The short form itself, generic words
-    and words shorter than 3 (Arabic) or 4 (English) letters never count."""
+    and words shorter than 3 (Arabic) or 4 (English) letters never count,
+    except a short form listed in VERIFIED_SHORT for this ticker (1017b F1)."""
     ar_full = alias.get("ar", "")
     short_stems = {_ar_stem(w) for w in _ar_words(short)}
     ar = set()
@@ -118,6 +126,11 @@ def distinctive_tokens(alias, ticker, short):
     en = {w.lower() for w in _ar_words(alias.get("en", ""))
           if w.isascii() and len(w) >= 4 and w.lower() not in GENERIC_EN
           and w.lower() not in {x.lower() for x in _ar_words(short) if x.isascii()}}
+    for tok in VERIFIED_SHORT.get(ticker.upper(), ()):
+        if tok.isascii():
+            en.add(tok.lower())
+        elif len(_ar_stem(tok)) >= 3:
+            ar.add(_ar_stem(tok))
     return ar, en, ticker.split(".")[0].lower()
 
 
@@ -174,6 +187,51 @@ def gnews(query, lang, country, days):
     return out
 
 
+def sortkey(it):
+    try:
+        return datetime.strptime(it["date"], "%a, %d %b %Y %H:%M:%S %Z")
+    except Exception:
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def build_scored(items, max_n, tr):
+    """Scored input in recency order: English originals as-is, Arabic headlines
+    translated (capped by tr["left"] across calls; tr["cache"] holds results, a
+    failure is cached as None); a failed translation falls back to the old
+    behaviour for that headline, counted and skipped.
+    Returns (scored, provenance, n_en, n_tr, n_ar_skip)."""
+    scored, provenance, scored_keys = [], [], set()
+    n_en = n_tr = n_ar_skip = 0
+    for i in items:
+        if len(scored) >= max_n:
+            break
+        title = i["title"]
+        if not is_arabic(title):
+            scored.append(title)
+            scored_keys.add(title.strip().lower())
+            provenance.append({"title": title, "lang": "en",
+                               "translated": False, "text": title})
+            n_en += 1
+            continue
+        if title in tr["cache"]:
+            en_text = tr["cache"][title]
+        elif tr["left"] > 0:
+            tr["left"] -= 1
+            en_text = translate_ar_en(title)
+            tr["cache"][title] = en_text
+        else:
+            en_text = None
+        if en_text and en_text.strip().lower() not in scored_keys:
+            scored.append(en_text)
+            scored_keys.add(en_text.strip().lower())
+            provenance.append({"title": title, "lang": "ar",
+                               "translated": True, "text": en_text})
+            n_tr += 1
+        else:
+            n_ar_skip += 1
+    return scored, provenance, n_en, n_tr, n_ar_skip
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ticker", required=True)
@@ -211,6 +269,8 @@ def main():
 
     days = args.days
     items, seen = [], set()
+    tr = {"cache": {}, "left": MAX_TRANSLATE}   # translations are shared by both passes
+    scored, provenance, n_en, n_tr, n_ar_skip = [], [], 0, 0, 0
     for _ in range(2):  # widen the window once if English coverage is thin
         for q, lang, country, short in queries:
             try:
@@ -225,47 +285,14 @@ def main():
                 if key and key not in seen:
                     seen.add(key)
                     items.append(it)
-        if len(items) >= 3 or days >= 90:
+        # 1017b F2: widen on the SCORABLE count after translation, not on the raw
+        # item count: three Arabic headlines that all fail translation score nothing.
+        items.sort(key=sortkey, reverse=True)
+        scored, provenance, n_en, n_tr, n_ar_skip = build_scored(items, args.max, tr)
+        if len(scored) >= 3 or days >= 90:
             break
         days = 90
 
-    def sortkey(it):
-        try:
-            return datetime.strptime(it["date"], "%a, %d %b %Y %H:%M:%S %Z")
-        except Exception:
-            return datetime.min.replace(tzinfo=timezone.utc)
-
-    items.sort(key=sortkey, reverse=True)
-
-    # Build the scored input in recency order: English originals as-is,
-    # Arabic headlines translated (capped); a failed translation falls
-    # back to the old behaviour for that headline — counted, skipped.
-    scored, provenance, scored_keys = [], [], set()
-    n_en = n_tr = n_ar_skip = 0
-    translate_budget = MAX_TRANSLATE
-    for i in items:
-        if len(scored) >= args.max:
-            break
-        title = i["title"]
-        if not is_arabic(title):
-            scored.append(title)
-            scored_keys.add(title.strip().lower())
-            provenance.append({"title": title, "lang": "en",
-                               "translated": False, "text": title})
-            n_en += 1
-            continue
-        en_text = None
-        if translate_budget > 0:
-            translate_budget -= 1
-            en_text = translate_ar_en(title)
-        if en_text and en_text.strip().lower() not in scored_keys:
-            scored.append(en_text)
-            scored_keys.add(en_text.strip().lower())
-            provenance.append({"title": title, "lang": "ar",
-                               "translated": True, "text": en_text})
-            n_tr += 1
-        else:
-            n_ar_skip += 1
     ar_total = sum(1 for i in items if is_arabic(i["title"]))
 
     with open(args.out, "w", encoding="utf-8") as f:
