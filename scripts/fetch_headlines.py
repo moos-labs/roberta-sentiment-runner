@@ -27,6 +27,15 @@ from datetime import datetime, timezone
 import requests
 
 UA = {"User-Agent": "Moos Labs research (moos@sherbeeny.com)"}
+# Company names for the EGX universe. Arabic + English names verified
+# against EGX disclosure headers as republished by Mubasher/FoudaLens
+# (borsagator evaluation/top30_manifest.json and worker/egx_harvest.py
+# EGX_COMPANIES, INS-PARALLEL-001 T1/T2, 2026-11-26). Entries with only
+# an English name: the Arabic legal name is not yet verified — never
+# guess one. The Arabic name is queried in the Arabic locale: for
+# thinly covered names the bare EGX code returns nothing at all, which
+# is what made ATQA/MPCO/OCDI/OLFI/MTIE fail with "no English
+# headlines" in the 2026-11-29 digest.
 ALIASES = {
     "POUL.CA": {"ar": "القاهرة للدواجن", "en": "Cairo Poultry"},
     "COMI.CA": {"ar": "البنك التجاري الدولي", "en": "Commercial International Bank Egypt"},
@@ -38,6 +47,39 @@ ALIASES = {
     "ABUK.CA": {"ar": "أبو قير للأسمدة", "en": "Abu Qir Fertilizers"},
     "AMOC.CA": {"ar": "الإسكندرية للزيوت المعدنية", "en": "AMOC Egypt"},
     "EKHO.CA": {"ar": "القابضة المصرية الكويتية", "en": "Egypt Kuwait Holding"},
+    "ACGC.CA": {"ar": "العربية لحليج الأقطان", "en": "Arab Cotton Ginning"},
+    "ADIB.CA": {"ar": "مصرف أبو ظبى الاسلامى - مصر", "en": "Abu Dhabi Islamic Bank- Egypt"},
+    "ARCC.CA": {"ar": "العربية للاسمنت", "en": "Arabian Cement Company"},
+    "ATQA.CA": {"ar": "مصر الوطنية للصلب - عتاقة", "en": "Misr National Steel - Ataqa"},
+    "CIRA.CA": {"en": "Cairo for Investment and Real Estate Development - Seera Education"},
+    "CLHO.CA": {"en": "Cleopatra Hospital Company"},
+    "EFID.CA": {"ar": "ايديتا للصناعات الغذائية", "en": "Edita Food Industries S.A.E"},
+    "EFIH.CA": {"ar": "اي فاينانس للاستثمارات المالية والرقمية", "en": "E-Finance For Digital and Financial Investements SAE"},
+    "EGAL.CA": {"ar": "مصر للالومنيوم", "en": "Egypt Aluminum"},
+    "EGAS.CA": {"ar": "غاز مصر", "en": "Natural Gas & Mining Project (Egypt Gas)"},
+    "ETRS.CA": {"ar": "المصرية لخدمات النقل والتجارة ايجيترانس نوسكو", "en": "Egyptian Transport and Commercial Services Company S.A.E."},
+    "FAIT.CA": {"ar": "بنك فيصل الاسلامي المصري", "en": "Faisal Islamic Bank of Egypt (S.A.E.)"},
+    "FAITA.CA": {"en": "Faisal Islamic Bank of Egypt - In US Dollars"},
+    "GOUR.CA": {"en": "Gourmet Egypt.Com Foods"},
+    "ICFC.CA": {"en": "International Company For Fertilizers & Chemicals"},
+    "IFAP.CA": {"ar": "الدوليه للمحاصيل الزراعيه", "en": "International Co for Agricultural Corps SAE"},
+    "ISPH.CA": {"ar": "ابن سينا فارما", "en": "Ibnsina Pharma"},
+    "JUFO.CA": {"ar": "جهينة للصناعات الغذائية", "en": "Juhayna Food Industries"},
+    "LCSW.CA": {"en": "Lecico Egypt"},
+    "MASR.CA": {"ar": "مدينة مصر للاسكان والتعمير", "en": "Medinet MASR Housing"},
+    "MCQE.CA": {"ar": "مصر للاسمنت - قنا", "en": "Misr Cement (Qena)"},
+    "MPCO.CA": {"ar": "المنصورة للدواجن", "en": "Mansourah Poultry"},
+    "MTIE.CA": {"ar": "ام.ام جروب للصناعة والتجارة العالمية", "en": "MM Group Industrial & International Trade (In Kind)"},
+    "OCDI.CA": {"ar": "السادس من اكتوبر للتنميه والاستثمار (سوديك)", "en": "Six of October Development and Investment"},
+    "OLFI.CA": {"en": "Obour Land For Food Industries"},
+    "ORAS.CA": {"ar": "اوراسكوم كونستراكشون بي ال سي", "en": "Orascom Construction PLC"},
+    "ORHD.CA": {"ar": "اوراسكوم للتنمية مصر", "en": "Orascom for Hotels and Development S.A.E."},
+    "ORWE.CA": {"ar": "النساجون الشرقيون للسجاد", "en": "Oriental Weavers Company for Carpets S.A.E."},
+    "PHDC.CA": {"ar": "بالم هيلز للتعمير", "en": "Palm Hills Development Company"},
+    "RACC.CA": {"en": "Raya Customer Experience"},
+    "RMDA.CA": {"ar": "العاشر من رمضان للصناعات الدوائية والمستحضرات تشخيصية-راميدا", "en": "Tenth Of Ramadan Pharmaceutical Industries & Diagnostic - Rameda"},
+    "SAUD.CA": {"ar": "بنك البركة مصر", "en": "Al Baraka Bank Egypt"},
+    "SKPC.CA": {"ar": "سيدى كرير للبتروكيماويات - سيدبك", "en": "Sidi Kerir Petrochemicals Co."},
 }
 
 GTX_URL = "https://translate.googleapis.com/translate_a/single"
@@ -94,6 +136,18 @@ def main():
     alias = ALIASES.get(ticker, {})
     queries = []
     if ticker.endswith(".CA"):
+        if alias.get("ar"):
+            queries.append((alias["ar"], "ar", "EG"))
+            # A long legal name can underperform as a query; when the
+            # name carries a short form — "(سوديك)" or a trailing
+            # "- عتاقة" — query that too.
+            m = re.search(r"\(([^)]{3,})\)", alias["ar"])
+            if m:
+                queries.append((m.group(1), "ar", "EG"))
+            else:
+                tail = re.split(r"-\s*", alias["ar"])[-1].strip()
+                if tail != alias["ar"] and len(tail) >= 4:
+                    queries.append((tail, "ar", "EG"))
         if alias.get("en"):
             queries.append((alias["en"], "en", "US"))
         queries.append((ticker + " stock", "en", "US"))
@@ -117,8 +171,7 @@ def main():
                 if key and key not in seen:
                     seen.add(key)
                     items.append(it)
-        en = [i for i in items if not is_arabic(i["title"])]
-        if len(en) >= 3 or days >= 90:
+        if len(items) >= 3 or days >= 90:
             break
         days = 90
 
